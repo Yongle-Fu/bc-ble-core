@@ -59,10 +59,13 @@ pub unsafe fn to_peripheral_id_with_char(id: *const c_char) -> PeripheralId {
 /// Convert a null-terminated C string array of UUID strings to a Vec<Uuid>.
 ///
 /// # Safety
-/// `services` must point to a readable, null-terminated array of valid C strings.
+/// A non-null `services` must point to a readable, null-terminated array of valid C strings.
 pub unsafe fn convert_to_uuids(
     services: *const *const c_char,
 ) -> Result<Vec<Uuid>, Box<dyn std::error::Error>> {
+    if services.is_null() {
+        return Err("No BLE service filter supplied".into());
+    }
     let mut uuids = Vec::new();
     let mut current = services;
 
@@ -102,6 +105,15 @@ pub unsafe fn cstr_to_string(ptr: *const c_char) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absent_and_explicitly_empty_scan_filters_are_distinct() {
+        let empty = [std::ptr::null()];
+        unsafe {
+            assert!(convert_to_uuids(std::ptr::null()).is_err());
+            assert!(convert_to_uuids(empty.as_ptr()).unwrap().is_empty());
+        }
+    }
 
     #[test]
     fn peripheral_id_round_trips_and_rejects_invalid_input() {
