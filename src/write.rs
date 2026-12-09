@@ -1,7 +1,7 @@
 //! BLE write with MTU chunking.
 
 use crate::adapter::get_central_adapter;
-use crate::c_utils::to_peripheral_id;
+use crate::c_utils::try_to_peripheral_id;
 use crate::connect::{connected_peripheral, find_peripheral, get_mtu};
 use crate::runtime::spawn_any;
 use btleplug::api::{CharPropFlags, Characteristic, Peripheral as _, WriteType};
@@ -139,28 +139,22 @@ pub async fn ble_write_value(
     without_response: bool,
     service_uuids: &[Uuid],
 ) {
-    if let Some(central) = get_central_adapter() {
-        let peripheral_id = to_peripheral_id(id);
-        log::debug!(
-            "write_value, peripheral_id: {:?}, data: {:02x?}",
-            peripheral_id,
-            data
-        );
-        if let Err(e) = perform_write_value(
-            &central,
-            &peripheral_id,
-            data,
-            without_response,
-            service_uuids,
-        )
-        .await
-        {
-            log::error!("Write value process failed: {e:?}");
-        }
-        log::debug!("write_value done.");
-    } else {
-        log::error!("No central adapter available.");
+    if let Err(error) = try_ble_write_value(id, data, without_response, service_uuids).await {
+        log::error!("Write value process failed: {error:#}");
     }
+}
+
+/// Await the complete write, returning errors from any fragment.
+pub async fn try_ble_write_value(
+    id: &str,
+    data: &[u8],
+    without_response: bool,
+    service_uuids: &[Uuid],
+) -> anyhow::Result<()> {
+    let central =
+        get_central_adapter().ok_or_else(|| anyhow::anyhow!("No central adapter available"))?;
+    let id = try_to_peripheral_id(id)?;
+    perform_write_value(&central, &id, data, without_response, service_uuids).await
 }
 
 /// Synchronous write (offloaded to background task).

@@ -187,9 +187,10 @@ pub fn ble_init_adapter() -> Result<(), anyhow::Error> {
     log::info!("ble_init_adapter");
     if get_central_adapter().is_none() {
         crate::runtime::block_on_any(async {
-            let _ = initialize_central_adapter().await;
-            log::info!("ble_init_adapter done.");
-        });
+            initialize_central_adapter()
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))
+        })?;
     }
     Ok(())
 }

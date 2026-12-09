@@ -332,35 +332,35 @@ pub async fn find_peripheral_for_connect(
 /// The `service_uuids` parameter specifies which service UUIDs to look for
 /// when discovering characteristics (device-specific).
 pub async fn connect_ble_with_services(id: &str, service_uuids: Vec<Uuid>, pair: bool) {
-    if let Some(central) = get_central_adapter() {
-        let peripheral_id = crate::c_utils::to_peripheral_id(id);
-        log::info!("connect_ble, peripheral_id: {peripheral_id:?}");
-
-        if let Err(error) =
-            perform_connect_with_state(central, peripheral_id, &service_uuids, pair, async {
-                Ok(|| {})
-            })
-            .await
-        {
-            log::error!("Failed to connect to peripheral: {error:#}");
-        }
-    } else {
-        log::error!("No central adapter available.");
+    if let Err(error) = try_connect_ble_with_services(id, &service_uuids, pair).await {
+        log::error!("Failed to connect to peripheral: {error:#}");
     }
+}
+
+/// Await connection setup and return adapter, identifier and GATT failures.
+pub async fn try_connect_ble_with_services(
+    id: &str,
+    service_uuids: &[Uuid],
+    pair: bool,
+) -> anyhow::Result<()> {
+    let central =
+        get_central_adapter().ok_or_else(|| anyhow::anyhow!("No central adapter available"))?;
+    let id = crate::c_utils::try_to_peripheral_id(id)?;
+    perform_connect_with_state(central, id, service_uuids, pair, async { Ok(|| {}) }).await
 }
 
 /// Disconnect from a BLE peripheral (async).
 pub async fn disconnect_ble(id: &str) {
-    if let Some(central) = get_central_adapter() {
-        let peripheral_id = crate::c_utils::to_peripheral_id(id);
-        log::info!("disconnect_ble, peripheral_id: {peripheral_id:?}");
-
-        if let Err(e) = perform_disconnect_with_state(central, peripheral_id).await {
-            log::error!("Failed to disconnect: {e:?}");
-        }
-    } else {
-        log::error!("No central adapter available.");
+    if let Err(error) = try_disconnect_ble(id).await {
+        log::error!("Failed to disconnect: {error:#}");
     }
+}
+
+/// Await disconnection and return errors to callers that expose completion.
+pub async fn try_disconnect_ble(id: &str) -> anyhow::Result<()> {
+    let central =
+        get_central_adapter().ok_or_else(|| anyhow::anyhow!("No central adapter available"))?;
+    perform_disconnect_with_state(central, crate::c_utils::try_to_peripheral_id(id)?).await
 }
 
 /// Synchronous connect (offloaded to background task).
