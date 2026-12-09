@@ -39,6 +39,17 @@ impl<T: ?Sized> CallbackSlot<T> {
         self.0.read().clone()
     }
 
+    fn clear_if_current(&self, expected: Arc<T>) {
+        let mut slot = self.0.write();
+        if slot
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &expected))
+        {
+            slot.take();
+        }
+        // The snapshot owns another reference until after the slot lock is released.
+    }
+
     fn is_registered(&self) -> bool {
         self.0.read().is_some()
     }
@@ -56,6 +67,20 @@ static RECEIVED_DATA_CALLBACK: CallbackSlot<dyn Fn(String, Vec<u8>) + Send + Syn
 static BATTERY_LEVEL_CALLBACK: CallbackSlot<dyn Fn(String, u8) + Send + Sync> = CallbackSlot::new();
 
 static CONNECTION_STATE_OBSERVERS: RwLock<Vec<ConnectionStateObserver>> = RwLock::new(Vec::new());
+
+/// Capture registrations at stop initiation so a replacement survives its completion.
+pub(crate) fn scan_callback_cleanup() -> impl FnOnce() {
+    let scan = SCAN_RESULT_CALLBACK.snapshot();
+    let discovered = DEVICE_DISCOVERED_CALLBACK.snapshot();
+    move || {
+        if let Some(callback) = scan {
+            SCAN_RESULT_CALLBACK.clear_if_current(callback);
+        }
+        if let Some(callback) = discovered {
+            DEVICE_DISCOVERED_CALLBACK.clear_if_current(callback);
+        }
+    }
+}
 
 // ==================== Adapter state ====================
 

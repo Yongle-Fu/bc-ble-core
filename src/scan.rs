@@ -1,7 +1,7 @@
 //! BLE scan start/stop with Windows software UUID filter.
 
 use crate::adapter::get_central_adapter;
-use crate::callbacks::{clear_device_discovered_callback, clear_scan_result_callback};
+use crate::callbacks::scan_callback_cleanup;
 use crate::runtime::block_on_any;
 use btleplug::api::{Central, GattTransport, Peripheral as _, PeripheralProperties, ScanFilter};
 use parking_lot::RwLock;
@@ -116,9 +116,15 @@ pub fn sync_start_scan_with_uuids(service_uuids: Vec<Uuid>) -> Result<(), anyhow
 
 /// Stop scanning and unregister the scan callbacks.
 pub async fn stop_scan() -> Result<(), anyhow::Error> {
-    stop_scan_preserving_callbacks().await?;
-    clear_scan_result_callback();
-    clear_device_discovered_callback();
+    stop_and_clear_callbacks(stop_scan_preserving_callbacks()).await
+}
+
+async fn stop_and_clear_callbacks(
+    stop: impl std::future::Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let cleanup = scan_callback_cleanup();
+    stop.await?;
+    cleanup();
     Ok(())
 }
 
@@ -144,6 +150,40 @@ mod tests {
     use super::*;
     use crate::callbacks::*;
     use btleplug::api::CentralEvent;
+
+    #[test]
+    fn pending_stop_preserves_a_replacement_discovery_callback() {
+        let _guard = crate::test_support::SCAN_CALLBACK_TEST_LOCK.lock();
+        block_on_any(async {
+            for success in [false, true] {
+                set_scan_result_callback(Box::new(|_| {}));
+                set_device_discovered_callback(Box::new(|_| {}));
+                let (release, stopped) = tokio::sync::oneshot::channel();
+                let mut task = Box::pin(stop_and_clear_callbacks(async {
+                    stopped.await.unwrap();
+                    anyhow::ensure!(success, "simulated adapter rejection");
+                    Ok(())
+                }));
+                assert!(futures::poll!(task.as_mut()).is_pending());
+                let (sent, received) = std::sync::mpsc::channel();
+                set_device_discovered_callback(Box::new(move |result| {
+                    sent.send(result.rssi).unwrap();
+                }));
+                release.send(()).unwrap();
+                assert_eq!(task.await.is_ok(), success);
+                run_device_discovered_callback(crate::types::ScanResult {
+                    rssi: -42,
+                    ..Default::default()
+                });
+                let result = received.try_recv();
+                let scan_registered = is_registered_scan_result();
+                clear_device_discovered_callback();
+                clear_scan_result_callback();
+                assert_eq!(result.unwrap(), -42);
+                assert_eq!(scan_registered, !success);
+            }
+        });
+    }
 
     #[test]
     fn failed_stop_keeps_active_scan_callbacks_until_cleanup_succeeds() {
