@@ -116,9 +116,10 @@ pub fn sync_start_scan_with_uuids(service_uuids: Vec<Uuid>) -> Result<(), anyhow
 
 /// Stop scanning and unregister the scan callbacks.
 pub async fn stop_scan() -> Result<(), anyhow::Error> {
+    stop_scan_preserving_callbacks().await?;
     clear_scan_result_callback();
     clear_device_discovered_callback();
-    stop_scan_preserving_callbacks().await
+    Ok(())
 }
 
 /// Stop scanning while keeping the registered callbacks for subsequent scans.
@@ -143,6 +144,23 @@ mod tests {
     use super::*;
     use crate::callbacks::*;
     use btleplug::api::CentralEvent;
+
+    #[test]
+    fn failed_stop_keeps_active_scan_callbacks_until_cleanup_succeeds() {
+        let _guard = crate::test_support::SCAN_CALLBACK_TEST_LOCK.lock();
+        set_scan_result_callback(Box::new(|_| {}));
+        set_device_discovered_callback(Box::new(|_| {}));
+        begin_scan(vec![]);
+        let result = block_on_any(stop_scan());
+        let retained =
+            is_scanning() && is_registered_scan_result() && is_registered_device_discovered();
+        set_scanning(false);
+        block_on_any(stop_scan()).unwrap();
+        assert!(result.is_err());
+        assert!(retained);
+        assert!(!is_registered_scan_result());
+        assert!(!is_registered_device_discovered());
+    }
 
     #[test]
     fn cached_devices_rssi_updates_filters_and_scan_restart_reach_callback() {
