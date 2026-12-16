@@ -21,6 +21,8 @@ use uuid::Uuid;
 
 #[derive(Default)]
 struct ConnectionSession {
+    #[cfg(any(windows, test))]
+    cleanup: Option<Cleanup>,
     peripheral: Option<Peripheral>,
     notifications: Option<tokio::task::JoinHandle<()>>,
     notification_worker: Option<NotificationWorker>,
@@ -67,7 +69,50 @@ impl ConnectionStateTracker {
     }
 }
 
+// A cancelled waiter must not cancel the close or start a second one.
+#[cfg(any(windows, test))]
+type Cleanup = futures::future::Shared<futures::future::BoxFuture<'static, Result<(), String>>>;
+
+#[cfg(any(windows, test))]
+fn start_cleanup(operation: impl Future<Output = anyhow::Result<()>> + Send + 'static) -> Cleanup {
+    use futures::FutureExt;
+    let task = spawn_global_with_handle(operation);
+    async move {
+        task.await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())
+    }
+    .boxed()
+    .shared()
+}
+
 impl ConnectionSession {
+    #[cfg(windows)]
+    fn begin_cleanup(&mut self, peripheral: Peripheral) -> Cleanup {
+        self.cleanup
+            .get_or_insert_with(|| {
+                start_cleanup(async move {
+                    peripheral.disconnect().await?;
+                    Ok(())
+                })
+            })
+            .clone()
+    }
+
+    #[cfg(any(windows, test))]
+    async fn finish_cleanup(&mut self) -> anyhow::Result<()> {
+        if let Some(cleanup) = &self.cleanup {
+            // Leave time for the caller's 3s disconnect deadline. A retry can
+            // join the same worker even after this wait expires.
+            let result = tokio::time::timeout(std::time::Duration::from_secs(2), cleanup.clone())
+                .await
+                .map_err(|_| anyhow::anyhow!("Previous BLE close still pending"))?;
+            self.cleanup = None;
+            result.map_err(anyhow::Error::msg)?;
+        }
+        Ok(())
+    }
+
     fn mark_inactive(&mut self, id: &PeripheralId) -> u64 {
         self.epoch = self.epoch.wrapping_add(1);
         self.peripheral = None;
@@ -264,6 +309,11 @@ pub(crate) async fn connected_peripheral(id: &PeripheralId) -> Option<Peripheral
 pub(crate) async fn handle_disconnected(central: &Adapter, id: &PeripheralId) {
     let slot = connection_session(id);
     let mut session = slot.lock().await;
+    #[cfg(windows)]
+    if session.cleanup.is_some() {
+        // The cleanup owner publishes the terminal state.
+        return;
+    }
     let peripheral = match session.peripheral.clone() {
         Some(peripheral) => Some(peripheral),
         None => find_peripheral(central, id).await.ok(),
@@ -422,6 +472,14 @@ async fn disconnect_session(
         Some(peripheral) => Some(peripheral),
         None => find_peripheral(central, id).await.ok(),
     };
+    #[cfg(windows)]
+    {
+        if let Some(peripheral) = peripheral {
+            drop(session.begin_cleanup(peripheral));
+        }
+        session.finish_cleanup().await?;
+    }
+    #[cfg(not(windows))]
     if let Some(peripheral) = peripheral
         && let Err(error) = peripheral.disconnect().await
     {
@@ -552,6 +610,25 @@ impl Drop for ConnectCancelGuard {
             if session.epoch != attempt_epoch || session.generation != generation {
                 return;
             }
+            #[cfg(windows)]
+            if let Some(peripheral) = peripheral {
+                let cleanup = session.begin_cleanup(peripheral);
+                drop(session);
+                let result = cleanup.await;
+                session = slot.lock().await;
+                if session.epoch != attempt_epoch
+                    || session.generation != generation
+                    || session.cleanup.is_none()
+                {
+                    return;
+                }
+                session.cleanup = None;
+                if let Err(error) = result {
+                    log::warn!("Cancelled BLE connection cleanup failed for {id}: {error}");
+                    return;
+                }
+            }
+            #[cfg(not(windows))]
             if let Some(peripheral) = peripheral {
                 let _ = peripheral.disconnect().await;
             }
@@ -591,6 +668,8 @@ async fn connect_session(
     let _ = pair;
     let slot = connection_session(id);
     let mut session = slot.lock().await;
+    #[cfg(windows)]
+    session.finish_cleanup().await?;
     let current = current_generation(id);
     anyhow::ensure!(
         generation.is_none_or(|generation| generation == current),
@@ -633,6 +712,16 @@ async fn connect_session(
 
     log::info!("Discovering services...");
     let prepared = async {
+        #[cfg(windows)]
+        {
+            // Multiple service UUIDs are alternatives. Only a single target is mandatory.
+            let required = match service_uuids {
+                [uuid] => Some(*uuid),
+                _ => None,
+            };
+            peripheral.discover_services_with_required(required).await?;
+        }
+        #[cfg(not(windows))]
         peripheral.discover_services().await?;
         // Start consuming before subscriptions and ancillary reads can produce a
         // burst into the backend's small notification buffer.
@@ -656,10 +745,17 @@ async fn connect_session(
     let battery_char = match prepared {
         Ok(battery_char) => battery_char,
         Err(error) => {
-            let _ = peripheral.disconnect().await;
-            session.stop_notifications(id).await;
-            let _ = session.mark_inactive(id);
-            cancel_guard.armed = false;
+            // Register cleanup before releasing the slot so an immediate retry
+            // joins it. Preserve the discovery error even if Close stalls.
+            #[cfg(windows)]
+            drop(session.begin_cleanup(peripheral.clone()));
+            #[cfg(not(windows))]
+            {
+                let _ = peripheral.disconnect().await;
+                session.stop_notifications(id).await;
+                let _ = session.mark_inactive(id);
+                cancel_guard.armed = false;
+            }
             return Err(error);
         }
     };
@@ -804,6 +900,40 @@ mod tests {
     use crate::test_support::device_id;
     use btleplug::api::ValueNotification;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn timed_out_close_stays_pending_until_worker_finishes() {
+        let (release, wait) = oneshot::channel();
+        let mut session = ConnectionSession {
+            cleanup: Some(start_cleanup(async move {
+                wait.await?;
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let error = session.finish_cleanup().await.unwrap_err();
+        assert!(error.to_string().contains("still pending"));
+        assert!(session.cleanup.is_some());
+        release.send(()).unwrap();
+        session.finish_cleanup().await.unwrap();
+        assert!(session.cleanup.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_close_waiter_rejoins_the_same_cleanup() {
+        let (release, wait) = oneshot::channel();
+        let mut session = ConnectionSession {
+            cleanup: Some(start_cleanup(async move {
+                wait.await?;
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        assert!(futures::poll!(Box::pin(session.finish_cleanup())).is_pending());
+        release.send(()).unwrap();
+        session.finish_cleanup().await.unwrap();
+        assert!(session.cleanup.is_none());
+    }
 
     fn notifications(
         receiver: tokio::sync::broadcast::Receiver<ValueNotification>,
