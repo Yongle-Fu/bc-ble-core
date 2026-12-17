@@ -73,6 +73,11 @@ fn select_write_characteristic<'a>(
 }
 
 /// Write data to a BLE peripheral, splitting into MTU-sized chunks.
+fn payload_limit(configured: usize, negotiated: u16) -> usize {
+    // Reserve the ATT opcode and handle. Attribute values are at most 512 bytes.
+    (configured.min(usize::from(negotiated)).max(23) - 3).min(512)
+}
+
 pub async fn perform_write_value(
     central: &Adapter,
     id: &PeripheralId,
@@ -117,18 +122,9 @@ async fn perform_write_value_serial(
         );
     }
 
-    // Split data into MTU-sized chunks
-    let mtu = get_mtu() - 3; // 3 bytes for GATT header
-    let mut data_len = data.len();
-    let mut offset = 0;
-    while data_len > 0 {
-        let chunk_len = std::cmp::min(data_len, mtu);
-        let chunk = &data[offset..offset + chunk_len];
+    for chunk in data.chunks(payload_limit(get_mtu(), peripheral.mtu())) {
         peripheral.write(tx_char, chunk, write_type).await?;
-        data_len -= chunk_len;
-        offset += chunk_len;
     }
-
     Ok(())
 }
 
@@ -240,6 +236,15 @@ mod tests {
         )
         .await
         .expect("A write error must release the transport gate");
+    }
+
+    #[test]
+    fn writes_respect_both_limits_and_att_overhead() {
+        assert_eq!(payload_limit(517, 23), 20);
+        assert_eq!(payload_limit(517, 247), 244);
+        assert_eq!(payload_limit(100, 247), 97);
+        assert_eq!(payload_limit(517, 517), 512);
+        assert_eq!(payload_limit(247, 0), 20);
     }
 
     fn uuid(value: u128) -> Uuid {
