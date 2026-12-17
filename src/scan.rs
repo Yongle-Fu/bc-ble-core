@@ -48,11 +48,11 @@ pub async fn start_scan_with_transport(
             service_uuids.clone()
         },
     };
-    begin_scan(service_uuids);
-    if let Err(error) = central.start_scan_with_transport(filter, transport).await {
-        set_scanning(false);
-        return Err(error.into());
-    }
+    start_backend(
+        service_uuids,
+        central.start_scan_with_transport(filter, transport),
+    )
+    .await?;
 
     // Cached callbacks can synchronously stop scanning.
     drop(transition);
@@ -71,36 +71,65 @@ pub async fn start_scan_with_transport(
     Ok(())
 }
 
+// Roll back the local flag on both backend rejection and future cancellation.
+struct PendingScanStart {
+    committed: bool,
+}
+
+async fn start_backend(
+    services: Vec<Uuid>,
+    start: impl std::future::Future<Output = btleplug::Result<()>>,
+) -> btleplug::Result<()> {
+    begin_scan(services);
+    let mut pending = PendingScanStart { committed: false };
+    start.await?;
+    pending.committed = true;
+    Ok(())
+}
+
+impl Drop for PendingScanStart {
+    fn drop(&mut self) {
+        if !self.committed {
+            set_scanning(false);
+        }
+    }
+}
+
 fn begin_scan(service_uuids: Vec<Uuid>) {
     *SCAN_FILTER_UUIDS.write() = service_uuids;
     MATCHED_DEVICES.write().clear();
     set_scanning(true);
 }
 
-pub(crate) fn deliver_discovered(id: &str, properties: PeripheralProperties, rssi: Option<i16>) {
-    if !is_scanning() || !crate::callbacks::is_registered_device_discovered() {
-        return;
+pub(crate) fn matches_scan(id: &str, services: &[Uuid]) -> bool {
+    let filters = SCAN_FILTER_UUIDS.read();
+    if !is_scanning() {
+        return false;
     }
-    let (has_filter, matches) = {
-        let filters = SCAN_FILTER_UUIDS.read();
-        (
-            !filters.is_empty(),
-            filters
-                .iter()
-                .any(|uuid| properties.services.contains(uuid)),
-        )
-    };
-    #[cfg(target_os = "windows")]
-    let matches = if has_filter {
+    if filters.is_empty() {
+        return true;
+    }
+    let matches = filters.iter().any(|uuid| services.contains(uuid));
+    #[cfg(windows)]
+    {
         let mut matched = MATCHED_DEVICES.write();
         if matches {
             matched.insert(id.to_owned());
         }
         matches || matched.contains(id)
-    } else {
-        true
-    };
-    if has_filter && !matches {
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = id;
+        matches
+    }
+}
+
+pub(crate) fn deliver_discovered(id: &str, properties: PeripheralProperties, rssi: Option<i16>) {
+    if !is_scanning() || !crate::callbacks::is_registered_device_discovered() {
+        return;
+    }
+    if !matches_scan(id, &properties.services) {
         return;
     }
     crate::callbacks::run_device_discovered_callback(crate::types::ScanResult {
@@ -156,6 +185,37 @@ mod tests {
     use super::*;
     use crate::callbacks::*;
     use btleplug::api::CentralEvent;
+
+    #[test]
+    fn cancelled_scan_start_allows_retry() {
+        let _guard = crate::test_support::SCAN_CALLBACK_TEST_LOCK.lock();
+        block_on_any(async {
+            let mut start = Box::pin(start_backend(vec![], std::future::pending()));
+            assert!(futures::poll!(start.as_mut()).is_pending());
+            assert!(is_scanning());
+            drop(start);
+            assert!(!is_scanning());
+            start_backend(vec![], async { Ok(()) }).await.unwrap();
+            assert!(is_scanning());
+            set_scanning(false);
+        });
+    }
+
+    #[test]
+    fn manufacturer_and_discovery_events_share_the_active_filter() {
+        let _guard = crate::test_support::SCAN_CALLBACK_TEST_LOCK.lock();
+        let service = Uuid::from_u128(7);
+        begin_scan(vec![service]);
+        assert!(!matches_scan("a", &[]));
+        assert!(matches_scan("a", &[service]));
+        assert_eq!(matches_scan("a", &[]), cfg!(windows));
+        assert!(!matches_scan("b", &[Uuid::from_u128(9)]));
+        set_scanning(false);
+        assert!(!matches_scan("a", &[service]));
+        begin_scan(vec![]);
+        assert!(matches_scan("b", &[]));
+        set_scanning(false);
+    }
 
     #[test]
     fn pending_stop_preserves_a_replacement_discovery_callback() {

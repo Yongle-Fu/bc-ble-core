@@ -1,7 +1,7 @@
 //! BLE central adapter initialization and event listening.
 
 use crate::callbacks::*;
-use crate::runtime::spawn_any;
+use crate::runtime::spawn_global_with_handle;
 use crate::scan::is_scanning;
 use crate::types::ScanResult;
 use btleplug::api::Peripheral as _;
@@ -46,14 +46,14 @@ pub async fn initialize_central_adapter() -> Result<(), Box<dyn std::error::Erro
     log::info!("Using adapter: {:?}", central.adapter_info().await?);
 
     for adapter in &adapters[1..] {
-        log::debug!("Other adapter: {:?}", adapter.adapter_info().await?);
+        log::debug!("Other adapter: {:?}", adapter.adapter_info().await);
     }
 
     let events = central.events().await?;
     *GLOBAL_CENTRAL.write() = Some(central.clone());
     log::info!("Central adapter initialized.");
 
-    spawn_any(async move {
+    spawn_global_with_handle(async move {
         log::info!("Starting central event listener...");
         if let Err(e) = listen_for_events(central, events).await {
             log::warn!("Failed to initialize event listener: {e:?}");
@@ -82,6 +82,15 @@ async fn listen_for_events(
     log::info!("central.events listener started.");
 
     while let Some(event) = events.next().await {
+        // Windows can split services and manufacturer data across packets.
+        // Remember matches even when only the manufacturer callback is set.
+        #[cfg(windows)]
+        if let CentralEvent::ServicesAdvertisement { id, services } = &event
+            && is_scanning()
+            && is_registered_scan_result()
+        {
+            crate::scan::matches_scan(&id.to_string(), services);
+        }
         if let Some((id, rssi)) = discovery_update(&event) {
             deliver_device_update(&central, id, rssi).await;
         }
@@ -158,6 +167,9 @@ async fn handle_manufacturer_data(
     let p = central.peripheral(id).await?;
     if let Some(properties) = btleplug::api::Peripheral::properties(&p).await? {
         let device_address = id.to_string();
+        if !crate::scan::matches_scan(&device_address, &properties.services) {
+            return Ok(());
+        }
         let device_name = properties.local_name;
         let rssi = properties.rssi.unwrap_or(0);
 
