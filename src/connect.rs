@@ -107,11 +107,15 @@ impl ConnectionSession {
     #[cfg(any(windows, test))]
     async fn finish_cleanup(&mut self, id: &PeripheralId) -> anyhow::Result<()> {
         if let Some(cleanup) = &self.cleanup {
-            // Leave time for the caller's 3s disconnect deadline. A retry can
-            // join the same worker even after this wait expires.
+            // Bound only this wait to leave time for the caller's 3s deadline.
+            // Keep cleanup so retries cannot overlap an unfinished WinRT Close().
+            // If Close() never returns, recovering may require a process restart.
             let result = tokio::time::timeout(std::time::Duration::from_secs(2), cleanup.clone())
                 .await
-                .map_err(|_| anyhow::anyhow!("Previous BLE close still pending"))?;
+                .map_err(|_| {
+                    log::warn!("Previous BLE close still pending after 2s wait, device={id}");
+                    anyhow::anyhow!("Previous BLE close still pending")
+                })?;
             result.map_err(anyhow::Error::msg)?;
             self.stop_notifications(id).await;
             self.cleanup = None;

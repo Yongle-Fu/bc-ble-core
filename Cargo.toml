@@ -10,7 +10,7 @@ repository = "https://github.com/Yongle-Fu/bc-ble-core"
 default = []
 
 [dependencies]
-btleplug = { git = "https://github.com/Yongle-Fu/btleplug", rev = "82f48b5e897f95389b43c1f75c40353c4454e1a7" }
+btleplug = { git = "https://github.com/Yongle-Fu/btleplug", rev = "9f3993dc1bb621c5122ccc210aa0bf6f012e70b3" }
 uuid = "1"
 futures = "0.3"
 tokio = { version = "1", features = ["full"] }
