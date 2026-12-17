@@ -84,6 +84,14 @@ pub(crate) fn scan_callback_cleanup() -> impl FnOnce() {
 
 // ==================== Adapter state ====================
 
+// A user callback must not terminate the shared adapter event loop or
+// prevent other observers from receiving the same state change.
+fn invoke_callback(name: &str, callback: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)).is_err() {
+        log::error!("BLE {name} callback panicked");
+    }
+}
+
 pub fn set_adapter_state_callback(callback: AdapterStateCallback) {
     ADAPTER_STATE_CALLBACK.set(Some(callback));
 }
@@ -91,7 +99,7 @@ pub fn set_adapter_state_callback(callback: AdapterStateCallback) {
 pub fn run_adapter_state_callback(state: CentralState) {
     log::info!("run_adapter_state_callback: {state:?}");
     if let Some(callback) = ADAPTER_STATE_CALLBACK.snapshot() {
-        callback(state);
+        invoke_callback("adapter state", || callback(state));
     } else {
         log::error!("Adapter state callback is not set");
     }
@@ -113,7 +121,7 @@ pub(crate) fn is_registered_device_discovered() -> bool {
 
 pub fn run_device_discovered_callback(result: ScanResult) {
     if let Some(callback) = DEVICE_DISCOVERED_CALLBACK.snapshot() {
-        callback(result);
+        invoke_callback("scan", || callback(result));
     }
 }
 
@@ -133,7 +141,7 @@ pub(crate) fn is_registered_scan_result() -> bool {
 
 pub fn run_scan_result_callback(result: ScanResult) {
     if let Some(callback) = SCAN_RESULT_CALLBACK.snapshot() {
-        callback(result);
+        invoke_callback("scan", || callback(result));
     }
 }
 
@@ -152,10 +160,10 @@ pub fn run_connection_state_callback(id: &PeripheralId, state: ConnectionState) 
     log::debug!("run_connection_state_callback: {id}, {state:?}");
     let observers = CONNECTION_STATE_OBSERVERS.read().clone();
     for observer in observers {
-        observer(id.to_string(), state);
+        invoke_callback("connection observer", || observer(id.to_string(), state));
     }
     if let Some(callback) = CONNECTION_STATE_CALLBACK.snapshot() {
-        callback(id.to_string(), state);
+        invoke_callback("connection state", || callback(id.to_string(), state));
     }
 }
 
@@ -179,7 +187,7 @@ pub fn set_battery_level_callback(callback: BatteryLevelCallback) {
 
 pub fn run_battery_level_callback(id: &PeripheralId, battery_level: u8) {
     if let Some(callback) = BATTERY_LEVEL_CALLBACK.snapshot() {
-        callback(id.to_string(), battery_level);
+        invoke_callback("battery level", || callback(id.to_string(), battery_level));
     }
 }
 
@@ -187,6 +195,18 @@ pub fn run_battery_level_callback(id: &PeripheralId, battery_level: u8) {
 mod tests {
     use super::*;
     use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn a_panicking_scan_callback_does_not_stop_dispatch() {
+        let _guard = crate::test_support::SCAN_CALLBACK_TEST_LOCK.lock();
+        set_scan_result_callback(Box::new(|_| panic!("simulated callback failure")));
+        run_scan_result_callback(ScanResult::default());
+        let (sent, received) = mpsc::channel();
+        set_scan_result_callback(Box::new(move |_| sent.send(()).unwrap()));
+        run_scan_result_callback(ScanResult::default());
+        clear_scan_result_callback();
+        received.try_recv().unwrap();
+    }
 
     #[test]
     fn connection_callback_can_replace_itself() {

@@ -2,11 +2,11 @@
 
 use crate::adapter::get_central_adapter;
 use crate::callbacks::*;
-use crate::constants::BATTERY_LEVEL_CHAR_UUID;
+use crate::constants::{BATTERY_LEVEL_CHAR_UUID, BATTERY_SERVICE_UUID};
 use crate::notifications::{
     NotificationStream, NotificationWorker, RECEIVE_QUEUE_CAPACITY, receive_notifications,
 };
-use crate::runtime::{spawn_any, spawn_any_with_handle, spawn_global_with_handle};
+use crate::runtime::{spawn_any, spawn_global_with_handle};
 use crate::types::*;
 use btleplug::api::{Central, CharPropFlags, Characteristic, GattTransport, Peripheral as _};
 use btleplug::platform::{Adapter, Peripheral, PeripheralId};
@@ -166,7 +166,7 @@ impl ConnectionSession {
         let sender = worker.sender.clone();
         let cancelled = worker.cancelled.clone();
         self.notification_worker = Some(worker);
-        self.notifications = Some(spawn_any_with_handle(async move {
+        self.notifications = Some(spawn_global_with_handle(async move {
             if let Err(reason) = receive_notifications(values, &sender, &cancelled).await {
                 log::error!(
                     "Notification intake failed: device={id} reason={reason}; disconnecting"
@@ -856,7 +856,11 @@ async fn connect_session(
 }
 
 async fn read_characteristic(peripheral: &Peripheral, uuid: Uuid) -> Result<String, anyhow::Error> {
-    if let Some(c) = peripheral.characteristics().iter().find(|c| c.uuid == uuid) {
+    if let Some(c) = peripheral.characteristics().iter().find(|c| {
+        c.service_uuid == crate::constants::DEVICE_INFO_SERVICE_UUID
+            && c.uuid == uuid
+            && c.properties.contains(CharPropFlags::READ)
+    }) {
         match peripheral.read(c).await {
             Ok(value) => Ok(String::from_utf8_lossy(&value).to_string()),
             Err(_) => Ok(String::new()),
@@ -905,8 +909,8 @@ fn deliver_notification(
 
     if is_rx {
         run_received_data_callback(id, data);
-    } else if value.uuid == BATTERY_LEVEL_CHAR_UUID {
-        let Some(&battery_level) = data.first() else {
+    } else if value.service_uuid == BATTERY_SERVICE_UUID && value.uuid == BATTERY_LEVEL_CHAR_UUID {
+        let Some(&battery_level) = data.first().filter(|&&level| level <= 100) else {
             return;
         };
         log::debug!("battery level: {battery_level:?}");
@@ -932,11 +936,18 @@ async fn setup_data_stream(
     log::debug!("Subscribed to RX characteristic.");
 
     let mut battery_char = None;
-    if let Some(found) = chars.iter().find(|c| c.uuid == BATTERY_LEVEL_CHAR_UUID) {
-        if let Err(e) = p.subscribe(found).await {
+    if let Some(found) = chars
+        .iter()
+        .find(|c| c.service_uuid == BATTERY_SERVICE_UUID && c.uuid == BATTERY_LEVEL_CHAR_UUID)
+    {
+        if found.properties.contains(CharPropFlags::NOTIFY)
+            && let Err(e) = p.subscribe(found).await
+        {
             log::error!("Failed to subscribe to battery: {e:?}");
         }
-        battery_char = Some(found.clone());
+        if found.properties.contains(CharPropFlags::READ) {
+            battery_char = Some(found.clone());
+        }
     }
 
     Ok(battery_char)
@@ -1039,6 +1050,26 @@ mod tests {
         release.send(()).unwrap();
         session.finish_cleanup(&device_id()).await.unwrap();
         assert!(session.cleanup.is_none());
+    }
+
+    #[test]
+    fn intake_survives_the_callers_runtime() {
+        let short = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut session = ConnectionSession::default();
+        let (source, _) = tokio::sync::broadcast::channel(1);
+        let id = device_id();
+        short.block_on(session.replace_notifications(
+            id.clone(),
+            HashSet::new(),
+            notifications(source.subscribe()),
+            None,
+        ));
+        short.shutdown_background();
+        assert_eq!(source.receiver_count(), 1);
+        crate::runtime::get_runtime().block_on(session.stop_notifications(&id));
+        assert_eq!(source.receiver_count(), 0);
     }
 
     fn notifications(

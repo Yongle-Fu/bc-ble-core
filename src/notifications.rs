@@ -31,7 +31,8 @@ impl NotificationWorker {
         let (sender, mut receiver) = mpsc::channel::<QueuedNotification>(capacity);
         let cancelled = Arc::new(AtomicBool::new(false));
         let stopped = cancelled.clone();
-        let task = tokio::task::spawn_blocking(move || {
+        // Session workers can outlive the runtime that initiated the connection.
+        let task = crate::runtime::get_runtime().spawn_blocking(move || {
             let mut processed = 0_u64;
             let mut max_queue_delay_us = 0_u128;
             while let Some((queued_at, value)) = receiver.blocking_recv() {
