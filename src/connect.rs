@@ -26,6 +26,7 @@ struct ConnectionSession {
     peripheral: Option<Peripheral>,
     notifications: Option<tokio::task::JoinHandle<()>>,
     notification_worker: Option<NotificationWorker>,
+    stopping: Option<futures::future::BoxFuture<'static, ()>>,
     epoch: u64,
     generation: u64,
 }
@@ -88,27 +89,32 @@ fn start_cleanup(operation: impl Future<Output = anyhow::Result<()>> + Send + 's
 
 impl ConnectionSession {
     #[cfg(windows)]
-    fn begin_cleanup(&mut self, peripheral: Peripheral) -> Cleanup {
-        self.cleanup
-            .get_or_insert_with(|| {
-                start_cleanup(async move {
-                    peripheral.disconnect().await?;
-                    Ok(())
-                })
-            })
-            .clone()
+    fn begin_cleanup(&mut self, id: &PeripheralId, peripheral: Peripheral) {
+        self.cleanup.get_or_insert_with(|| {
+            let cleanup = start_cleanup(async move {
+                peripheral.disconnect().await?;
+                Ok(())
+            });
+            spawn_global_with_handle(complete_pending_disconnect(
+                connection_session(id),
+                id.clone(),
+                cleanup.clone(),
+            ));
+            cleanup
+        });
     }
 
     #[cfg(any(windows, test))]
-    async fn finish_cleanup(&mut self) -> anyhow::Result<()> {
+    async fn finish_cleanup(&mut self, id: &PeripheralId) -> anyhow::Result<()> {
         if let Some(cleanup) = &self.cleanup {
             // Leave time for the caller's 3s disconnect deadline. A retry can
             // join the same worker even after this wait expires.
             let result = tokio::time::timeout(std::time::Duration::from_secs(2), cleanup.clone())
                 .await
                 .map_err(|_| anyhow::anyhow!("Previous BLE close still pending"))?;
-            self.cleanup = None;
             result.map_err(anyhow::Error::msg)?;
+            self.stop_notifications(id).await;
+            self.cleanup = None;
         }
         Ok(())
     }
@@ -161,6 +167,19 @@ impl ConnectionSession {
                 log::error!(
                     "Notification intake failed: device={id} reason={reason}; disconnecting"
                 );
+                #[cfg(windows)]
+                if let Some(peripheral) = disconnect_on_failure {
+                    let slot = connection_session(&id);
+                    let mut session = slot.lock().await;
+                    if session
+                        .notification_worker
+                        .as_ref()
+                        .is_some_and(|worker| Arc::ptr_eq(&worker.cancelled, &cancelled))
+                    {
+                        session.begin_cleanup(&id, peripheral);
+                    }
+                }
+                #[cfg(not(windows))]
                 if let Some(peripheral) = disconnect_on_failure
                     && let Err(error) = peripheral.disconnect().await
                 {
@@ -178,7 +197,12 @@ impl ConnectionSession {
             let _ = task.await;
         }
         if let Some(worker) = self.notification_worker.take() {
-            worker.stop().await;
+            self.stopping = Some(Box::pin(worker.stop()));
+        }
+        // A cancelled waiter must leave the callback join available to retries.
+        if let Some(task) = &mut self.stopping {
+            task.await;
+            self.stopping = None;
         }
     }
 }
@@ -454,6 +478,34 @@ pub fn perform_disconnect_with_state(
     }
 }
 
+// The caller can time out or drop its future before the Windows close finishes.
+// Only the waiter for the still-registered close may retire this session.
+#[cfg(any(windows, test))]
+async fn complete_pending_disconnect(
+    slot: Arc<tokio::sync::Mutex<ConnectionSession>>,
+    id: PeripheralId,
+    cleanup: Cleanup,
+) {
+    let result = cleanup.clone().await;
+    let mut session = slot.lock().await;
+    if !session
+        .cleanup
+        .as_ref()
+        .is_some_and(|pending| pending.ptr_eq(&cleanup))
+    {
+        return;
+    }
+    session.cleanup = None;
+    if let Err(error) = result {
+        log::warn!("Delayed BLE close failed for {id}: {error}");
+    }
+    session.stop_notifications(&id).await;
+    let epoch = session.mark_inactive(&id);
+    let generation = session.generation;
+    drop(session);
+    publish_disconnected(&id, generation, epoch);
+}
+
 async fn disconnect_session(
     central: &Adapter,
     id: &PeripheralId,
@@ -475,9 +527,9 @@ async fn disconnect_session(
     #[cfg(windows)]
     {
         if let Some(peripheral) = peripheral {
-            drop(session.begin_cleanup(peripheral));
+            session.begin_cleanup(id, peripheral);
         }
-        session.finish_cleanup().await?;
+        session.finish_cleanup(id).await?;
     }
     #[cfg(not(windows))]
     if let Some(peripheral) = peripheral
@@ -612,21 +664,8 @@ impl Drop for ConnectCancelGuard {
             }
             #[cfg(windows)]
             if let Some(peripheral) = peripheral {
-                let cleanup = session.begin_cleanup(peripheral);
-                drop(session);
-                let result = cleanup.await;
-                session = slot.lock().await;
-                if session.epoch != attempt_epoch
-                    || session.generation != generation
-                    || session.cleanup.is_none()
-                {
-                    return;
-                }
-                session.cleanup = None;
-                if let Err(error) = result {
-                    log::warn!("Cancelled BLE connection cleanup failed for {id}: {error}");
-                    return;
-                }
+                session.begin_cleanup(&id, peripheral);
+                return;
             }
             #[cfg(not(windows))]
             if let Some(peripheral) = peripheral {
@@ -669,7 +708,7 @@ async fn connect_session(
     let slot = connection_session(id);
     let mut session = slot.lock().await;
     #[cfg(windows)]
-    session.finish_cleanup().await?;
+    session.finish_cleanup(id).await?;
     let current = current_generation(id);
     anyhow::ensure!(
         generation.is_none_or(|generation| generation == current),
@@ -748,7 +787,7 @@ async fn connect_session(
             // Register cleanup before releasing the slot so an immediate retry
             // joins it. Preserve the discovery error even if Close stalls.
             #[cfg(windows)]
-            drop(session.begin_cleanup(peripheral.clone()));
+            session.begin_cleanup(id, peripheral.clone());
             #[cfg(not(windows))]
             {
                 let _ = peripheral.disconnect().await;
@@ -790,10 +829,15 @@ async fn connect_session(
         .as_ref()
         .is_some_and(|worker| worker.cancelled.load(std::sync::atomic::Ordering::Acquire))
     {
-        let _ = peripheral.disconnect().await;
-        session.stop_notifications(id).await;
-        let _ = session.mark_inactive(id);
-        cancel_guard.armed = false;
+        #[cfg(windows)]
+        session.begin_cleanup(id, peripheral.clone());
+        #[cfg(not(windows))]
+        {
+            let _ = peripheral.disconnect().await;
+            session.stop_notifications(id).await;
+            let _ = session.mark_inactive(id);
+            cancel_guard.armed = false;
+        }
         anyhow::bail!("Notification intake failed during connection setup");
     }
     let epoch = session.mark_active(id, peripheral.clone());
@@ -911,12 +955,70 @@ mod tests {
             })),
             ..Default::default()
         };
-        let error = session.finish_cleanup().await.unwrap_err();
+        let error = session.finish_cleanup(&device_id()).await.unwrap_err();
         assert!(error.to_string().contains("still pending"));
         assert!(session.cleanup.is_some());
         release.send(()).unwrap();
-        session.finish_cleanup().await.unwrap();
+        session.finish_cleanup(&device_id()).await.unwrap();
         assert!(session.cleanup.is_none());
+    }
+
+    #[tokio::test]
+    async fn delayed_disconnect_retires_only_its_own_cleanup() {
+        let id = crate::c_utils::to_peripheral_id(if cfg!(target_vendor = "apple") {
+            "00000000-0000-0000-0000-000000000045"
+        } else if cfg!(target_os = "linux") {
+            "hci0/dev_12_34_56_55_55_45"
+        } else {
+            "12:34:56:55:55:45"
+        });
+        let slot = Arc::new(tokio::sync::Mutex::new(ConnectionSession::default()));
+        let old = start_cleanup(async { Ok(()) });
+        let (release, wait) = oneshot::channel();
+        let current = start_cleanup(async move {
+            wait.await?;
+            Ok(())
+        });
+        slot.lock().await.cleanup = Some(current.clone());
+        complete_pending_disconnect(slot.clone(), id.clone(), old).await;
+        assert_eq!(slot.lock().await.epoch, 0);
+        let worker = tokio::spawn(complete_pending_disconnect(
+            slot.clone(),
+            id.clone(),
+            current,
+        ));
+        assert!(slot.lock().await.finish_cleanup(&id).await.is_err());
+        release.send(()).unwrap();
+        worker.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while STATE_TRACKER.lock()[&id].last_delivered
+                != Some((0, ConnectionState::Disconnected))
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("disconnect completion was not delivered");
+        let session = slot.lock().await;
+        assert_eq!(session.epoch, 1);
+        assert!(session.cleanup.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_callback_join_remains_pending_for_retry() {
+        let (release, wait) = oneshot::channel();
+        let mut session = ConnectionSession {
+            cleanup: Some(start_cleanup(async { Ok(()) })),
+            stopping: Some(Box::pin(async move { wait.await.unwrap() })),
+            ..Default::default()
+        };
+        session.cleanup.clone().unwrap().await.unwrap();
+        let id = device_id();
+        assert!(futures::poll!(Box::pin(session.finish_cleanup(&id))).is_pending());
+        assert!(session.cleanup.is_some() && session.stopping.is_some());
+        release.send(()).unwrap();
+        session.finish_cleanup(&id).await.unwrap();
+        assert!(session.cleanup.is_none() && session.stopping.is_none());
     }
 
     #[tokio::test]
@@ -929,9 +1031,9 @@ mod tests {
             })),
             ..Default::default()
         };
-        assert!(futures::poll!(Box::pin(session.finish_cleanup())).is_pending());
+        assert!(futures::poll!(Box::pin(session.finish_cleanup(&device_id()))).is_pending());
         release.send(()).unwrap();
-        session.finish_cleanup().await.unwrap();
+        session.finish_cleanup(&device_id()).await.unwrap();
         assert!(session.cleanup.is_none());
     }
 

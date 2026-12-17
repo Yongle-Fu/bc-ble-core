@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
+static SCAN_TRANSITION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 lazy_static::lazy_static! {
   pub(crate) static ref GLOBAL_SCANNING: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
   pub static ref SCAN_FILTER_UUIDS: Arc<RwLock<Vec<Uuid>>> = Arc::new(RwLock::new(Vec::new()));
@@ -33,6 +35,7 @@ pub async fn start_scan_with_transport(
     transport: GattTransport,
 ) -> Result<(), anyhow::Error> {
     log::info!("start_scan_with_uuids: {service_uuids:?}");
+    let transition = SCAN_TRANSITION.lock().await;
     if is_scanning() {
         return Err(anyhow::anyhow!("Scan already running."));
     }
@@ -51,6 +54,8 @@ pub async fn start_scan_with_transport(
         return Err(error.into());
     }
 
+    // Cached callbacks can synchronously stop scanning.
+    drop(transition);
     // BlueZ may emit only RSSI updates for devices already in its cache.
     // Initial adapter events can also predate the application's first scan.
     match central.peripherals().await {
@@ -131,6 +136,7 @@ async fn stop_and_clear_callbacks(
 /// Stop scanning while keeping the registered callbacks for subsequent scans.
 pub async fn stop_scan_preserving_callbacks() -> Result<(), anyhow::Error> {
     log::info!("stop_scan");
+    let _transition = SCAN_TRANSITION.lock().await;
     if !is_scanning() {
         return Ok(());
     }
