@@ -38,31 +38,26 @@ in the downstream lockfile.
 
 ```toml
 [dependencies]
-bc-ble-core = { git = "https://github.com/Yongle-Fu/bc-ble-core.git", rev = "b048a1fcaab5e195c6c0768f66aa27748397084e" }
+bc-ble-core = { git = "https://github.com/Yongle-Fu/bc-ble-core.git", rev = "0b29ac42eb09454159c1125ca19cf4b5e22f5bb2" }
 ```
 
 If the SDK also declares `btleplug` directly, keep it on the same Git source and
 revision as the shared crate.
 
-Each SDK provides its own service UUIDs and wires up `received_data_callback`:
+Pass the device ID from a scan result and the service UUID for your device.
+Use the async adapter initializer when running inside Tokio.
 
 ```rust
 use bc_ble_core::prelude::*;
 
-// Define device-specific constants
-static MY_SERVICE_UUID: Uuid = Uuid::from_u128(0x4de5a20c_0001_ae20_bf63_0242ac130002);
-
-// Initialize and wire up
-bc_ble_core::adapter::ble_init_adapter()?;
-bc_ble_core::callbacks::set_received_data_callback(Box::new(|id, data| {
-    MyDevice::receive_data(id, data);
-}));
-
-// Scan
-start_scan_with_uuids(vec![MY_SERVICE_UUID]).await?;
-
-// Connect (service UUIDs determine which characteristics to subscribe to)
-connect_ble_with_services("device-id", vec![MY_SERVICE_UUID]).await;
+async fn connect_device(id: &str, service: Uuid) -> Result<(), Box<dyn std::error::Error>> {
+    initialize_central_adapter().await?;
+    set_received_data_callback(Box::new(|id, data| {
+        println!("{id} received {} bytes", data.len());
+    }));
+    try_connect_ble_with_services(id, &[service], false).await?;
+    Ok(())
+}
 ```
 
 ## License
